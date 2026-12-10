@@ -1,23 +1,20 @@
 import '../../../../core/services/local/sqlite_service.dart';
-import '../../../../core/services/sync/sync_manager.dart';
 import '../../../../core/services/firebase/firebase_service.dart';
 import '../models/log_model.dart';
 import '../../domain/repositories/logs_repository.dart';
 
 class LogsRepositoryImpl implements ILogsRepository {
   final _local = SqliteService.instance;
-  final _sync = SyncManager.instance;
   final _remote = FirebaseService.instance;
 
   @override
   Future<void> createLog(LogModel log) async {
+    // الإصلاح: كانت السجلات تُضاف لطابور المزامنة (pending_sync) بينما
+    // _dispatchOperation في SyncManager لا يملك حالة 'logs' → كل سجل
+    // يفشل مع 'Unknown table: logs' ويُعاد retry حتى 10 مرات بلا فائدة.
+    // السجلات محلية بحسب التصميم، وعند عدم وجود بيانات محلية تُجلب من
+    // Firestore مباشرة في getAllLogs أدناه.
     await _local.insert('logs', log.toSqliteMap());
-    await _sync.enqueue(
-      tableName: 'logs',
-      operation: 'create',
-      docId: log.id,
-      data: log.toMap(),
-    );
   }
 
   @override

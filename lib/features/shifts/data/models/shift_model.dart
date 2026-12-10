@@ -114,9 +114,23 @@ class ShiftModel extends Equatable {
       userName: map['userName'] ?? '',
       date: map['date'] ?? '',
       roleToday: ShiftRole.fromString(map['roleToday'] ?? 'cases'),
-      permissions: ShiftPermissions.fromMap(
-        (map['permissions'] as Map<String, dynamic>?) ?? {},
-      ),
+      // SQLite يخزن الصلاحيات كأعمدة مسطحة (canAccessCases...) بينما
+      // Firestore يخزنها كخريطة permissions متداخلة — يجب دعم الصيغتين
+      // عند القراءة، وإلا كانت الصلاحيات تعود false دائماً من SQLite
+      permissions: map.containsKey('canAccessCases')
+          ? ShiftPermissions(
+              canAccessCases: (map['canAccessCases'] ?? 0) == 1 ||
+                  map['canAccessCases'] == true,
+              canAccessInventory: (map['canAccessInventory'] ?? 0) == 1 ||
+                  map['canAccessInventory'] == true,
+              canGoExternal: (map['canGoExternal'] ?? 0) == 1 ||
+                  map['canGoExternal'] == true,
+              canManageFinancials: (map['canManageFinancials'] ?? 0) == 1 ||
+                  map['canManageFinancials'] == true,
+            )
+          : ShiftPermissions.fromMap(
+              (map['permissions'] as Map<String, dynamic>?) ?? {},
+            ),
       notes: map['notes'] ?? '',
       createdBy: map['createdBy'] ?? '',
       createdAt: AppDateUtils.parseDynamic(map['createdAt']),

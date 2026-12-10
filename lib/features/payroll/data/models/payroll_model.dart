@@ -63,7 +63,7 @@ class PayrollModel {
       'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
       'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر',
     ];
-    return months[month - 1];
+    return months[(month - 1).clamp(0, 11)];
   }
 
   /// عنوان الفترة - Period title

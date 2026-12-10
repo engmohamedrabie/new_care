@@ -38,7 +38,11 @@ class FinancialsLoaded extends FinancialsState {
     );
   }
 
-  double get totalIncome => cases.fold(0, (sum, c) => sum + c.totalPrice);
+  // الإصلاح: الدخل الفعلي يخصم الخصومات — كان يجمع totalPrice فقط
+  // فيظهر الدخل أعلى من الحقيقة عند وجود خصومات (نفس منطق لوحة التحكم:
+  // totalPrice - discount)
+  double get totalIncome =>
+      cases.fold(0, (sum, c) => sum + c.totalPrice - c.discount);
   double get totalExpenses => expenses.fold(0, (sum, e) => sum + e.amount);
   double get netProfit => totalIncome - totalExpenses;
 
