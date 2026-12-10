@@ -10,12 +10,12 @@ class DashboardKpiMetrics extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final totalCases = (stats['todayCases'] ?? 0) as int;
-    final completedCases = (stats['completedCases'] ?? 0) as int;
     final availableNurses = (stats['availableNurses'] ?? 0) as int;
     final todayRevenue = (stats['todayRevenue'] ?? 0.0) as double;
 
     // حساب المقاييس
-    final completionRate = totalCases > 0 ? (completedCases / totalCases) : 0.0;
+    // ملاحظة: أزيل مؤشر "معدل الإنجاز اليومي" — كان يقرأ stats['completedCases']
+    // وهو مفتاح غير مُنتَج أبداً (نموذج الحالة لا يتبع حالة إتمام) فكان يعرض 0% دائماً
     final avgCaseValue = totalCases > 0 ? todayRevenue / totalCases : 0.0;
     final efficiency = availableNurses > 0 ? totalCases / availableNurses : 0.0;
 
@@ -39,14 +39,6 @@ class DashboardKpiMetrics extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 24),
-          _buildKpiItem(
-            'معدل الإنجاز اليومي',
-            '${(completionRate * 100).toStringAsFixed(1)}%',
-            completionRate,
-            AppColors.success,
-            Icons.task_alt_rounded,
-          ),
-          const Divider(height: 32),
           _buildKpiItem(
             'متوسط قيمة الحالة',
             NumberFormatter.currency(avgCaseValue),
@@ -124,4 +116,3 @@ class DashboardKpiMetrics extends StatelessWidget {
     );
   }
 }
-

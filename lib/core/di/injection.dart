@@ -71,7 +71,10 @@ Future<void> initDI() async {
   sl.registerLazySingleton<SyncManager>(() => SyncManager.instance);
   
   // SyncService depends on FirebaseService and SqliteService
-  sl.registerLazySingleton<SyncService>(() => SyncService.instance);
+  // ملاحظة: يجب إنشاء SyncService مباشرة وليس عبر SyncService.instance
+  // لأن instance نفسه يستدعي sl<SyncService>() مما يسبب استدعاءً دائرياً
+  // يؤدي إلى StackOverflowError عند أول حل للمعرّف
+  sl.registerLazySingleton<SyncService>(() => SyncService());
 
   // === خدمات جديدة - New Services ===
   sl.registerLazySingleton<BackupService>(() => BackupService.instance);
@@ -103,7 +106,10 @@ Future<void> initDI() async {
 
   sl.registerLazySingleton(() => AuthCubit(authRepository: sl()));
   sl.registerFactory(() => ConnectivityCubit());
-  sl.registerFactory(() => ErrorCubit());
+  // ErrorCubit كـ LazySingleton: SyncService يرسل الأخطاء عبر sl<ErrorCubit>()
+  // ومع registerFactory كانت تُنشأ نسخة جديدة لا يستمع لها BlocProvider في app.dart
+  // فلا تظهر رسالة الخطأ للمستخدم أبداً
+  sl.registerLazySingleton<ErrorCubit>(() => ErrorCubit());
   sl.registerFactory(() => CasesCubit(casesRepository: sl()));
   sl.registerFactory(() => ProceduresCubit(proceduresRepository: sl()));
   sl.registerFactory(() => InventoryCubit(inventoryRepository: sl()));
