@@ -1,0 +1,638 @@
+--- a/lib/core/services/sync/sync_manager.dart
++++ b/lib/core/services/sync/sync_manager.dart
+@@ -200,6 +200,7 @@
+             try {
+               final model = UserModel.fromMap(u, u['id'] as String);
+               await _firebaseService.updateUser(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('users', u['id'] as String);
+               await Future.delayed(const Duration(milliseconds: 100));
+             } catch (e) {
+               log('[SyncManager] ❌ Failed to upload user ${u['id']}: $e');
+@@ -215,6 +216,7 @@
+             try {
+               final model = CaseModel.fromMap(c, c['id'] as String);
+               await _firebaseService.updateCase(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('cases', c['id'] as String);
+               await Future.delayed(const Duration(milliseconds: 100));
+             } catch (e) {
+               log('[SyncManager] ❌ Failed to upload case ${c['id']}: $e');
+@@ -230,6 +232,7 @@
+             try {
+               final model = InventoryModel.fromMap(i, i['id'] as String);
+               await _firebaseService.updateInventoryItem(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('inventory', i['id'] as String);
+               await Future.delayed(const Duration(milliseconds: 100));
+             } catch (e) {
+               log('[SyncManager] ❌ Failed to upload inventory ${i['id']}: $e');
+@@ -245,6 +248,7 @@
+             try {
+               final model = ProcedureModel.fromMap(p, p['id'] as String);
+               await _firebaseService.updateProcedure(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('procedures', p['id'] as String);
+               await Future.delayed(const Duration(milliseconds: 100));
+             } catch (e) {
+               log('[SyncManager] ❌ Failed to upload procedure ${p['id']}: $e');
+@@ -260,6 +264,7 @@
+             try {
+               final model = ShiftModel.fromMap(s, s['id'] as String);
+               await _firebaseService.updateShift(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('shifts', s['id'] as String);
+               await Future.delayed(const Duration(milliseconds: 100));
+             } catch (e) {
+               log('[SyncManager] ❌ Failed to upload shift ${s['id']}: $e');
+@@ -275,6 +280,7 @@
+             try {
+               final model = AttendanceModel.fromMap(a, a['id'] as String);
+               await _firebaseService.checkIn(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('attendance', a['id'] as String);
+               await Future.delayed(const Duration(milliseconds: 100));
+             } catch (e) {
+               log('[SyncManager] ❌ Failed to upload attendance ${a['id']}: $e');
+@@ -290,6 +296,7 @@
+             try {
+               final model = PayrollModel.fromMap(p, p['id'] as String);
+               await _firebaseService.updatePayroll(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('payroll', p['id'] as String);
+               await Future.delayed(const Duration(milliseconds: 100));
+             } catch (e) {
+               log('[SyncManager] ❌ Failed to upload payroll ${p['id']}: $e');
+@@ -305,6 +312,7 @@
+             try {
+               final model = ExpenseModel.fromMap(ex, ex['id'] as String);
+               await _firebaseService.updateExpense(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('expenses', ex['id'] as String);
+               await Future.delayed(const Duration(milliseconds: 100));
+             } catch (e) {
+               log('[SyncManager] ❌ Failed to upload expense ${ex['id']}: $e');
+@@ -315,9 +323,8 @@
+           throw Exception('Unknown table: $tableName');
+       }
+ 
+-      // تنظيف طابور المزامنة الخاص بهذا الجدول
+-      _emitProgress('تنظيف الطابور...', icon: '🧹', step: 2, total: 3);
+-      await db.delete('pending_sync', where: 'tableName = ?', whereArgs: [tableName]);
++      // الإصلاح: لا يُمسح الطابور بشكل شامل هنا — العمليات المعلقة تُحذف
++      // لكل سجل عند نجاح رفعه فقط (_clearPendingFor)، والفاشل يبقى للمحاولة لاحقاً
+       _emitProgress('تمت مزامنة القسم بنجاح ✓', icon: '🎉', step: 3, total: 3, isDone: true);
+       log('[SyncManager] ✓ Category "$tableName" uploaded & pending queue cleared');
+     } catch (e) {
+@@ -678,6 +685,21 @@
+     }
+   }
+ 
++  /// حذف العملية المعلقة لسجل تم رفعه بنجاح — الإبقاء على ما فشل
++  /// Remove the pending op for a successfully uploaded record (keep failed ones)
++  Future<void> _clearPendingFor(String tableName, String docId) async {
++    try {
++      final db = await _sqliteService.database;
++      await db.delete(
++        'pending_sync',
++        where: 'tableName = ? AND docId = ?',
++        whereArgs: [tableName, docId],
++      );
++    } catch (e) {
++      log('[SyncManager] Failed to clear pending op for $tableName/$docId: $e');
++    }
++  }
++
+   /// استبدال كل البيانات في Firestore بالبيانات المحلية
+   /// Replace ALL Firestore data with local SQLite data
+   Future<void> _uploadAllLocalData() async {
+@@ -698,6 +720,7 @@
+         try {
+           final model = UserModel.fromMap(u, u['id'] as String);
+           await _firebaseService.updateUser(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('users', u['id'] as String);
+           await Future.delayed(const Duration(milliseconds: 100));
+         } catch (e) {
+           log('[SyncManager] ❌ Failed to upload user ${u['id']}: $e');
+@@ -712,6 +735,7 @@
+         try {
+           final model = CaseModel.fromMap(c, c['id'] as String);
+           await _firebaseService.updateCase(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('cases', c['id'] as String);
+           await Future.delayed(const Duration(milliseconds: 100));
+         } catch (e) {
+           log('[SyncManager] ❌ Failed to upload case ${c['id']}: $e');
+@@ -726,6 +750,7 @@
+         try {
+           final model = InventoryModel.fromMap(i, i['id'] as String);
+           await _firebaseService.updateInventoryItem(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('inventory', i['id'] as String);
+           await Future.delayed(const Duration(milliseconds: 100));
+         } catch (e) {
+           log('[SyncManager] ❌ Failed to upload inventory ${i['id']}: $e');
+@@ -740,6 +765,7 @@
+         try {
+           final model = ProcedureModel.fromMap(p, p['id'] as String);
+           await _firebaseService.updateProcedure(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('procedures', p['id'] as String);
+           await Future.delayed(const Duration(milliseconds: 100));
+         } catch (e) {
+           log('[SyncManager] ❌ Failed to upload procedure ${p['id']}: $e');
+@@ -754,6 +780,7 @@
+         try {
+           final model = ShiftModel.fromMap(s, s['id'] as String);
+           await _firebaseService.updateShift(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('shifts', s['id'] as String);
+           await Future.delayed(const Duration(milliseconds: 100));
+         } catch (e) {
+           log('[SyncManager] ❌ Failed to upload shift ${s['id']}: $e');
+@@ -768,6 +795,7 @@
+         try {
+           final model = AttendanceModel.fromMap(a, a['id'] as String);
+           await _firebaseService.checkIn(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('attendance', a['id'] as String);
+           await Future.delayed(const Duration(milliseconds: 100));
+         } catch (e) {
+           log('[SyncManager] ❌ Failed to upload attendance ${a['id']}: $e');
+@@ -782,6 +810,7 @@
+         try {
+           final model = PayrollModel.fromMap(p, p['id'] as String);
+           await _firebaseService.updatePayroll(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('payroll', p['id'] as String);
+           await Future.delayed(const Duration(milliseconds: 100));
+         } catch (e) {
+           log('[SyncManager] ❌ Failed to upload payroll ${p['id']}: $e');
+@@ -796,15 +825,15 @@
+         try {
+           final model = ExpenseModel.fromMap(ex, ex['id'] as String);
+           await _firebaseService.updateExpense(model).timeout(const Duration(seconds: 30));
++          await _clearPendingFor('expenses', ex['id'] as String);
+           await Future.delayed(const Duration(milliseconds: 100));
+         } catch (e) {
+           log('[SyncManager] ❌ Failed to upload expense ${ex['id']}: $e');
+         }
+       }
+ 
+-      // 9. مسح طابور المزامنة
+-      _emitProgress('تنظيف الطابور...', icon: '🧹', step: 9, total: totalSteps);
+-      await db.delete('pending_sync');
++      // 9. الإصلاح: لا يُمسح الطابور الشامل هنا — السجلات التي رُفعت بنجاح
++      // حُذفت عملياتها المعلقة بالفعل عبر _clearPendingFor، والفاشل يبقى معلقاً
+       _emitProgress('تمت المزامنة بنجاح ✓', icon: '🎉', step: totalSteps, total: totalSteps, isDone: true);
+       log('[SyncManager] ✓ All local data uploaded & pending queue cleared');
+ 
+--- a/lib/core/services/local/sqlite_service.dart
++++ b/lib/core/services/local/sqlite_service.dart
+@@ -725,6 +725,11 @@
+ 
+   /// إنشاء نسخة احتياطية - Create backup
+   Future<String> createBackup() async {
++    // الإصلاح: دمج بيانات WAL في الملف الرئيسي قبل النسخ (كما في
++    // backupToPath) — النسخ بدون checkpoint كانت قد تفقد آخر المعاملات
++    final db = await database;
++    try { await db.rawQuery('PRAGMA wal_checkpoint(FULL)'); } catch (_) {}
++
+     final dbPath = await _getDatabasePath();
+     final appDir = await getApplicationSupportDirectory();
+     final backupPath = p.join(appDir.path, 'backup_${DateTime.now().millisecondsSinceEpoch}.db');
+--- a/lib/core/services/sync/outside_cases_listener.dart
++++ b/lib/core/services/sync/outside_cases_listener.dart
+@@ -100,22 +100,27 @@
+         }
+       }
+ 
+-      // 3. Delete from outside_cases collection
++      // 3. الإصلاح: إعادة الإضافة إلى cases أولاً — كان الحذف من
++      // outside_cases يتم قبل الكتابة البديلة، ولو فشلت الكتابة (شبكة/صلاحيات)
++      // لفقدت النسخة السحابية نهائياً. الآن: اكتب البديل ثم احذف المصدر
++      await _firestore
++          .collection('cases')
++          .doc(doc.id)
++          .set(caseModel.toMap());
++      log(
++        '[OutsideCasesListener] Re-added case "${doc.id}" to cases collection',
++      );
++
++      // 4. Delete from outside_cases collection (بعد نجاح الإضافة)
+       await _firestore.collection('outside_cases').doc(doc.id).delete();
+       log(
+         '[OutsideCasesListener] Deleted case "${doc.id}" from outside_cases',
+       );
+ 
+-      // 4. Notify UI to refresh (Cases + Reports + Inventory screens)
++      // 5. Notify UI to refresh (Cases + Reports + Inventory screens)
+       CaseChangeNotifier().notifyCaseAdded(doc.id);
+       DataChangeNotifier().notifyLocalDataChanged();
+ 
+-      // 5. Re-add to main cases collection for backup
+-      await _firestore
+-          .collection('cases')
+-          .doc(doc.id)
+-          .set(caseModel.toMap());
+-
+       return {
+         'success': true,
+         'message': 'تم حفظ الحالة "${caseModel.patientName}" بنجاح وتحديث المخزون',
+--- a/lib/features/attendance/presentation/cubit/attendance_cubit.dart
++++ b/lib/features/attendance/presentation/cubit/attendance_cubit.dart
+@@ -24,6 +24,10 @@
+   Timer? _statusRefreshTimer;
+   Timer? _autoCheckoutTimer;
+   String? _currentUserIdForRefresh;
++  // الإصلاح: علم يمنع تكرار تحميل الإحصائيات — استدعاء loadAnalytics من init()
++  // كان يرجع مبكراً دائماً لأن الحالة لم تصبح Loaded بعد، فرسم آخر 7 أيام
++  // لا يُحمّل أبداً (يظهر "لا توجد بيانات كافية" دائماً)
++  bool _hasLoadedInitialStats = false;
+ 
+   @override
+   Future<void> close() {
+@@ -276,6 +280,11 @@
+             } else {
+               emit(AttendanceLoaded(records: filteredRecords));
+             }
++            // الإصلاح: تحميل إحصائيات آخر 7 أيام بعد أول اكتمال تحميل فعلي
++            if (!_hasLoadedInitialStats) {
++              _hasLoadedInitialStats = true;
++              loadAnalytics(userId: userId);
++            }
+           },
+           onError: (e) {
+             emit(AttendanceError('خطأ في تحميل سجلات الحضور: ${e.toString()}'));
+--- a/lib/features/attendance/data/repositories/attendance_repository_impl.dart
++++ b/lib/features/attendance/data/repositories/attendance_repository_impl.dart
+@@ -408,7 +408,11 @@
+   Future<void> deleteAttendance(String id) async {
+     try {
+       await _firestore.collection('attendance').doc(id).delete();
+-      log('[AttendanceRepo] ✓ Deleted attendance record $id from Firestore');
++      // الإصلاح: حذف النسخة المحلية أيضاً — الرواتب تُحسب من SQLite
++      // (getMonthlyAttendanceRecords) فكان السجل المحذوف سحابياً فقط
++      // يستمر في حساب ساعات وأيام الراتب محلياً
++      await _local.delete('attendance', where: 'id = ?', whereArgs: [id]);
++      log('[AttendanceRepo] ✓ Deleted attendance record $id (Firestore + local)');
+     } catch (e) {
+       log('[AttendanceRepo] Error deleting attendance record: $e');
+       rethrow;
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -44,7 +44,14 @@
+ 
+   sqfliteFfiInit();
+ 
+-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
++  // الإصلاح: DefaultFirebaseOptions.currentPlatform يرمي UnsupportedError
++  // على منصات غير مهيأة (مثل Linux رغم وجود مجلد linux/ في المشروع) —
++  // كان يُسقط التطبيق قبل runApp. الآن نبدأ بوضع Offline عند الفشل
++  try {
++    await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
++  } catch (e) {
++    debugPrint('Firebase init skipped (offline mode): $e');
++  }
+ 
+   await SqliteService.instance.database;
+ 
+--- a/lib/core/utils/ui_feedback.dart
++++ b/lib/core/utils/ui_feedback.dart
+@@ -19,7 +19,10 @@
+ 
+   /// عرض تنبيه تحذير - Warning Toast
+   static void showWarning(BuildContext context, String message) {
+-    AppToast.showError(context, message); // Warning can use error color or we add warning to AppToast
++    AppToast.showError(
++      context,
++      message,
++    ); // Warning can use error color or we add warning to AppToast
+   }
+ 
+   /// عرض تنبيه معلومة - Info Toast
+@@ -58,10 +61,7 @@
+             ),
+             content: Text(
+               message,
+-              style: const TextStyle(
+-                fontFamily: 'Cairo',
+-                fontSize: 14,
+-              ),
++              style: const TextStyle(fontFamily: 'Cairo', fontSize: 14),
+             ),
+             shape: RoundedRectangleBorder(
+               borderRadius: BorderRadius.circular(16),
+@@ -80,7 +80,9 @@
+               ElevatedButton(
+                 onPressed: () => Navigator.of(context).pop(true),
+                 style: ElevatedButton.styleFrom(
+-                  backgroundColor: isDestructive ? AppColors.error : AppColors.primary,
++                  backgroundColor: isDestructive
++                      ? AppColors.error
++                      : AppColors.primary,
+                   foregroundColor: Colors.white,
+                   shape: RoundedRectangleBorder(
+                     borderRadius: BorderRadius.circular(8),
+@@ -106,7 +108,7 @@
+     final formKey = GlobalKey<FormState>();
+     bool obscure = true;
+ 
+-    return await showDialog<String>(
++    final result = await showDialog<String>(
+       context: context,
+       builder: (context) => StatefulBuilder(
+         builder: (context, setDialogState) => AlertDialog(
+@@ -121,7 +123,11 @@
+               children: [
+                 const Text(
+                   'أدخل كلمة المرور الجديدة (6 أحرف على الأقل)',
+-                  style: TextStyle(fontFamily: 'Cairo', fontSize: 13, color: AppColors.textSecondary),
++                  style: TextStyle(
++                    fontFamily: 'Cairo',
++                    fontSize: 13,
++                    color: AppColors.textSecondary,
++                  ),
+                 ),
+                 const SizedBox(height: 16),
+                 TextFormField(
+@@ -132,12 +138,18 @@
+                     labelText: 'كلمة المرور الجديدة',
+                     prefixIcon: const Icon(Icons.lock_outline_rounded),
+                     suffixIcon: IconButton(
+-                      icon: Icon(obscure ? Icons.visibility_off : Icons.visibility),
++                      icon: Icon(
++                        obscure ? Icons.visibility_off : Icons.visibility,
++                      ),
+                       onPressed: () => setDialogState(() => obscure = !obscure),
+                     ),
+-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
++                    border: OutlineInputBorder(
++                      borderRadius: BorderRadius.circular(12),
++                    ),
+                   ),
+-                  validator: (v) => (v == null || v.length < 6) ? 'يجب أن تكون 6 أحرف على الأقل' : null,
++                  validator: (v) => (v == null || v.length < 6)
++                      ? 'يجب أن تكون 6 أحرف على الأقل'
++                      : null,
+                 ),
+               ],
+             ),
+@@ -156,7 +168,9 @@
+               style: ElevatedButton.styleFrom(
+                 backgroundColor: AppColors.primary,
+                 foregroundColor: Colors.white,
+-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
++                shape: RoundedRectangleBorder(
++                  borderRadius: BorderRadius.circular(8),
++                ),
+               ),
+               child: const Text('حفظ', style: TextStyle(fontFamily: 'Cairo')),
+             ),
+@@ -164,6 +178,8 @@
+         ),
+       ),
+     );
++    // الإصلاح: تحرير الـ controller بعد إغلاق الحوار — كان يتسرب بلا dispose
++    controller.dispose();
++    return result;
+   }
+ }
+-
+--- a/lib/features/cases/presentation/cubit/cases_cubit.dart
++++ b/lib/features/cases/presentation/cubit/cases_cubit.dart
+@@ -19,6 +19,7 @@
+   final SyncManager _syncManager;
+   StreamSubscription? _caseChangeSub;
+   String? _activeNurseId; // حفظ فلتر الممرض - Store nurse filter for reloads
++  String? _lastLoadedNurseId; // فلتر الممرض المطبّق فعلياً على الحالة الحالية
+ 
+   CasesCubit({
+     required ICasesRepository casesRepository,
+@@ -102,11 +103,16 @@
+   }) async {
+     if (!force &&
+         state is CasesLoaded &&
++        // الإصلاح: مقارنة فلتر الممرض أيضاً — الكيوبت مشترك عالمياً ولا يُعاد
++        // إنشاؤه عند تبديل الحساب، وبدون هذه المقارنة كان مدير جديد يرى
++        // بيانات فلتر الممرض السابق إذا تطابق الفلتر الزمني فقط
++        _lastLoadedNurseId == _activeNurseId &&
+         (state as CasesLoaded).timeFilter == timeFilter &&
+         (state as CasesLoaded).customStartDate == customStartDate &&
+         (state as CasesLoaded).customEndDate == customEndDate)
+       return;
+ 
++    _lastLoadedNurseId = _activeNurseId;
+     emit(CasesLoading());
+     try {
+       final dateRange = _getDateRange(
+--- a/lib/features/dashboard/presentation/screens/main_layout.dart
++++ b/lib/features/dashboard/presentation/screens/main_layout.dart
+@@ -5,7 +5,6 @@
+ import 'package:new_care/core/widgets/sidebar_widget.dart';
+ import 'package:new_care/features/auth/presentation/cubit/auth_cubit.dart';
+ import 'package:new_care/features/auth/presentation/cubit/auth_state.dart';
+-import 'package:new_care/features/auth/presentation/screens/login_screen.dart';
+ import 'package:new_care/features/dashboard/presentation/screens/dashboard_screen.dart';
+ import 'package:new_care/features/cases/presentation/screens/cases_screen.dart';
+ import 'package:new_care/features/procedures/presentation/screens/procedures_screen.dart';
+@@ -69,116 +68,113 @@
+   Widget build(BuildContext context) {
+     final useDrawer = ResponsiveHelper.shouldShowDrawer(context);
+ 
+-    return BlocListener<AuthCubit, AuthState>(
+-      listener: (context, state) {
+-        if (state is AuthUnauthenticated) {
+-          Navigator.of(context).pushReplacement(
+-            MaterialPageRoute(builder: (_) => const LoginScreen()),
+-          );
+-        }
+-      },
+-      child: Scaffold(
+-        key: _scaffoldKey,
+-        // === Drawer for small screens ===
+-        drawer: useDrawer
+-            ? Drawer(
+-                width: ResponsiveHelper.getSidebarWidth(context),
+-                child: BlocBuilder<AuthCubit, AuthState>(
+-                  builder: (context, state) {
+-                    final user = context.read<AuthCubit>().currentUser;
+-                      return SidebarWidget(
+-                        selectedIndex: _selectedIndex,
+-                        onItemSelected: (index) {
+-                          setState(() => _selectedIndex = index);
+-                          Navigator.pop(context); // Close drawer after selection
+-                        },
+-                        userName: user?.name ?? 'مستخدم',
+-                        userId: user?.id ?? '',
+-                        userRole: user?.role.value ?? 'nurse',
+-                        userRoleLabel: user?.role.label ?? 'ممرض',
+-                      );
++    // الإصلاح: أُزيل BlocListener<AuthCubit> مع pushReplacement(LoginScreen)
++    // — تبديل home في app.dart يغطي حالة AuthUnauthenticated تلقائياً،
++    // والتنقل اليدوي كان ينشئ شاشة دخول ثانية فوق الشاشة الحالية
++    // (ازدواج الحالات وتهيئة مزدوجة للشاشات الثقيلة)
++    return Scaffold(
++      key: _scaffoldKey,
++      // === Drawer for small screens ===
++      drawer: useDrawer
++          ? Drawer(
++              width: ResponsiveHelper.getSidebarWidth(context),
++              child: BlocBuilder<AuthCubit, AuthState>(
++                builder: (context, state) {
++                  final user = context.read<AuthCubit>().currentUser;
++                  return SidebarWidget(
++                    selectedIndex: _selectedIndex,
++                    onItemSelected: (index) {
++                      setState(() => _selectedIndex = index);
++                      Navigator.pop(context); // Close drawer after selection
+                     },
+-                  ),
+-                )
+-              : null,
+-          body: Row(
+-            children: [
+-              // === الشريط الجانبي - Sidebar (desktop only) ===
+-              if (!useDrawer)
+-                BlocBuilder<AuthCubit, AuthState>(
+-                  builder: (context, state) {
+-                    final user = context.read<AuthCubit>().currentUser;
+-                    return SidebarWidget(
+-                      selectedIndex: _selectedIndex,
+-                      onItemSelected: (index) {
+-                        setState(() => _selectedIndex = index);
+-                      },
+-                      userName: user?.name ?? 'مستخدم',
+-                      userId: user?.id ?? '',
+-                      userRole: user?.role.value ?? 'nurse',
+-                      userRoleLabel: user?.role.label ?? 'ممرض',
+-                    );
++                    userName: user?.name ?? 'مستخدم',
++                    userId: user?.id ?? '',
++                    userRole: user?.role.value ?? 'nurse',
++                    userRoleLabel: user?.role.label ?? 'ممرض',
++                  );
++                },
++              ),
++            )
++          : null,
++      body: Row(
++        children: [
++          // === الشريط الجانبي - Sidebar (desktop only) ===
++          if (!useDrawer)
++            BlocBuilder<AuthCubit, AuthState>(
++              builder: (context, state) {
++                final user = context.read<AuthCubit>().currentUser;
++                return SidebarWidget(
++                  selectedIndex: _selectedIndex,
++                  onItemSelected: (index) {
++                    setState(() => _selectedIndex = index);
++                  },
++                  userName: user?.name ?? 'مستخدم',
++                  userId: user?.id ?? '',
++                  userRole: user?.role.value ?? 'nurse',
++                  userRoleLabel: user?.role.label ?? 'ممرض',
++                );
++              },
++            ),
+ 
+-            // === المحتوى الرئيسي - Main Content ===
+-            Expanded(
+-              child: Column(
+-                children: [
+-                  // === شريط التطبيق للشاشات الصغيرة ===
+-                  if (useDrawer)
+-                    Container(
+-                      height: 56,
+-                      padding: const EdgeInsets.symmetric(horizontal: 12),
+-                      decoration: const BoxDecoration(
+-                        gradient: AppColors.sidebarGradient,
+-                      ),
+-                      child: Row(
+-                        children: [
+-                          IconButton(
+-                            onPressed: () =>
+-                                _scaffoldKey.currentState?.openDrawer(),
+-                            icon: const Icon(
+-                              Icons.menu_rounded,
+-                              color: Colors.white,
+-                            ),
++          // === المحتوى الرئيسي - Main Content ===
++          Expanded(
++            child: Column(
++              children: [
++                // === شريط التطبيق للشاشات الصغيرة ===
++                if (useDrawer)
++                  Container(
++                    height: 56,
++                    padding: const EdgeInsets.symmetric(horizontal: 12),
++                    decoration: const BoxDecoration(
++                      gradient: AppColors.sidebarGradient,
++                    ),
++                    child: Row(
++                      children: [
++                        IconButton(
++                          onPressed: () =>
++                              _scaffoldKey.currentState?.openDrawer(),
++                          icon: const Icon(
++                            Icons.menu_rounded,
++                            color: Colors.white,
+                           ),
+-                          const SizedBox(width: 8),
+-                          const Text(
+-                            'نيو كير',
+-                            style: TextStyle(
+-                              fontFamily: 'Cairo',
+-                              fontSize: 18,
+-                              fontWeight: FontWeight.w700,
+-                              color: Colors.white,
+-                            ),
++                        ),
++                        const SizedBox(width: 8),
++                        const Text(
++                          'نيو كير',
++                          style: TextStyle(
++                            fontFamily: 'Cairo',
++                            fontSize: 18,
++                            fontWeight: FontWeight.w700,
++                            color: Colors.white,
+                           ),
+-                        ],
+-                      ),
++                        ),
++                      ],
+                     ),
+-                  // === محتوى الصفحة ===
+-                  Expanded(
+-                    child: Container(
+-                      color: AppColors.background,
+-                      child: BlocBuilder<AuthCubit, AuthState>(
+-                        builder: (context, state) {
+-                          final user = context.read<AuthCubit>().currentUser;
+-                          final role = user?.role.value ?? 'nurse';
+-                          final screens = _getAvailableScreens(role);
+-
+-                          return IndexedStack(
+-                            index: _selectedIndex < screens.length ? _selectedIndex : 0,
+-                            children: screens,
+-                          );
+-                        },
+-                      ),
++                  ),
++                // === محتوى الصفحة ===
++                Expanded(
++                  child: Container(
++                    color: AppColors.background,
++                    child: BlocBuilder<AuthCubit, AuthState>(
++                      builder: (context, state) {
++                        final user = context.read<AuthCubit>().currentUser;
++                        final role = user?.role.value ?? 'nurse';
++                        final screens = _getAvailableScreens(role);
++
++                        return IndexedStack(
++                          index: _selectedIndex < screens.length
++                              ? _selectedIndex
++                              : 0,
++                          children: screens,
++                        );
++                      },
+                     ),
+                   ),
+-                ],
+-              ),
++                ),
++              ],
+             ),
+-          ],
+-        ),
++          ),
++        ],
+       ),
+     );
+   }
