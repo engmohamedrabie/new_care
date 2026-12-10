@@ -1,0 +1,957 @@
+diff --git a/lib/core/services/firebase/firebase_service.dart b/lib/core/services/firebase/firebase_service.dart
+index b31710b..d51d815 100644
+--- a/lib/core/services/firebase/firebase_service.dart
++++ b/lib/core/services/firebase/firebase_service.dart
+@@ -534,6 +534,10 @@ class FirebaseService {
+     _incWrite();
+-    await _attendanceRef.doc(attendanceId).update({
++    // استخدام set مع merge بدلاً من update لجعل العملية idempotent:
++    // إذا لم يكن المستند موجوداً على Firestore بعد (مثلاً سُجّل الحضور من
++    // جهاز آخر لم تتم مزامنته)، فسيفشل update() ويُلغي تحديث الحضور محلياً
++    // أيضاً، بينما set(merge: true) ينجح دائماً مثل checkIn
++    await _attendanceRef.doc(attendanceId).set({
+       'checkOutTime': DateTime.now().toIso8601String(),
+       'status': 'checked_out',
+-    });
++    }, SetOptions(merge: true));
+   }
+@@ -770,7 +774,13 @@ class FirebaseService {
+     final snapshots = await collection.get();
+-    final batch = _firestore.batch();
+-    for (final doc in snapshots.docs) {
+-      batch.delete(doc.reference);
++    // Firestore يحدّ الـ batch بـ 500 عملية — التقسيم على دفعات من 450
++    // يمنع فشل commit() مع الجداول الكبيرة (الحالات/الحضور) الذي كان
++    // يترك السحابة مفرغة جزئياً والرفع غير مكتمل
++    const chunkSize = 450;
++    for (var i = 0; i < snapshots.docs.length; i += chunkSize) {
++      final batch = _firestore.batch();
++      for (final doc in snapshots.docs.skip(i).take(chunkSize)) {
++        batch.delete(doc.reference);
++      }
++      await batch.commit();
+     }
+-    await batch.commit();
+     _incWrite();
+diff --git a/lib/core/services/local/sqlite_service.dart b/lib/core/services/local/sqlite_service.dart
+index ddeeabb..da66fa7 100644
+--- a/lib/core/services/local/sqlite_service.dart
++++ b/lib/core/services/local/sqlite_service.dart
+@@ -11,2 +11,5 @@ class SqliteService {
+   static Database? _database;
++  // الإصلاح: تخزين Future الفتح نفسه — الفحص ثم الانتظار القديم كان
++  // يسمح لاستدعاءين متزامنين أثناء الإقلاع بفتح الاتصال مرتين
++  static Future<Database>? _databaseFuture;
+
+@@ -20,5 +23,8 @@ class SqliteService {
+   /// تهيئة قاعدة البيانات - Initialize database
+-  Future<Database> get database async {
+-    if (_database != null) return _database!;
++  Future<Database> get database {
++    _databaseFuture ??= _openDatabase();
++    return _databaseFuture!;
++  }
+
++  Future<Database> _openDatabase() async {
+     sqfliteFfiInit();
+@@ -26,3 +32,3 @@ class SqliteService {
+     final dbPath = await _getDatabasePath();
+-    _database = await databaseFactoryFfi.openDatabase(
++    final db = await databaseFactoryFfi.openDatabase(
+       dbPath,
+@@ -34,3 +40,4 @@ class SqliteService {
+     );
+-    return _database!;
++    _database = db;
++    return db;
+   }
+@@ -577,2 +584,6 @@ class SqliteService {
+   Future<void> saveClinicInfo(String name, String phone, String address) async {
++    // حفظ جميع الحقول الثلاثة — الحفاظ على العنوان فقط كان يتسبب في
++    // فقدان إدخالات المستخدم للاسم ورقم الهاتف مع رسالة "تم الحفظ بنجاح"
++    await setSetting('clinic_name', name);
++    await setSetting('clinic_phone', phone);
+     await setSetting('clinic_address', address);
+@@ -634,4 +645,7 @@ class SqliteService {
+     final db = await database;
++    // ربط الكمية عند الصفر (MAX) حتى لا تصبح سالبة أبدًا — نفس سلوك
++    // الجهة السحابية (clamp(0, 999999) في FirebaseService.deductInventoryItem)
++    // لمنع انحراف الكميات بين النسختين المحلية والسحابية عند السباقات
+     await db.rawUpdate(
+-      'UPDATE inventory SET quantity = quantity - ? WHERE id = ?',
++      'UPDATE inventory SET quantity = MAX(quantity - ?, 0) WHERE id = ?',
+       [quantity, id],
+@@ -764,2 +778,4 @@ class SqliteService {
+       _database = null;
++      // إعادة تعيين الـ Future حتى تُفتح القاعدة من جديد بعد الاستعادة
++      _databaseFuture = null;
+     }
+diff --git a/lib/core/services/notifications/notification_service.dart b/lib/core/services/notifications/notification_service.dart
+index a1d6323..88c7e7a 100644
+--- a/lib/core/services/notifications/notification_service.dart
++++ b/lib/core/services/notifications/notification_service.dart
+@@ -137,3 +137,5 @@ class NotificationService {
+     await _localNotifications.show(
+-      id: DateTime.now().millisecond,
++      // الإصلاح: millisecond (0-999) كان يجعل الإشعارات المتتالية خلال نفس
++      // الثانية تستبدل بعضها — معرّف فريد من زمن النظام
++      id: DateTime.now().millisecondsSinceEpoch & 0x7fffffff,
+       title: title,
+diff --git a/lib/core/services/pdf/report_service.dart b/lib/core/services/pdf/report_service.dart
+index c9edfaf..366372f 100644
+--- a/lib/core/services/pdf/report_service.dart
++++ b/lib/core/services/pdf/report_service.dart
+@@ -1626,4 +1626,5 @@ class ReportService {
+               final item = inventoryData[i];
+-              final qty = item['quantity'] as int;
+-              final minQty = item['minQuantity'] as int;
++              final qty = (item['quantity'] ?? 0) as int;
++              // fix: SQLite column is minStock, not minQuantity
++              final minQty = (item['minStock'] ?? 5) as int;
+               final status = qty <= 0
+diff --git a/lib/core/services/sync/outside_cases_listener.dart b/lib/core/services/sync/outside_cases_listener.dart
+index b89df9f..20c48c4 100644
+--- a/lib/core/services/sync/outside_cases_listener.dart
++++ b/lib/core/services/sync/outside_cases_listener.dart
+@@ -8,2 +8,3 @@ import '../notifications/case_change_notifier.dart';
+ import '../notifications/data_change_notifier.dart';
++import 'sync_manager.dart';
+ import '../../../features/cases/data/models/case_model.dart';
+@@ -81,2 +82,5 @@ class OutsideCasesListener {
+       // 2. Deduct inventory - خصم المستلزمات من المخزون
++      // الإصلاح: كان الخصم يُطبّق على SQLite فقط دون مزامنة مع Firestore —
++      // عبر enqueue تُطبّق نفس العملية محلياً وتُضاف لطابور المزامنة
++      // لتنفيذها على السحابة لاحقاً (بنفس آلية cases_cubit.addCase)
+       for (final supply in caseModel.suppliesUsed) {
+@@ -86,3 +90,8 @@ class OutsideCasesListener {
+         if (inventoryId != null) {
+-          await _sqlite.deductInventory(inventoryId, supply.quantity);
++          await SyncManager.instance.enqueue(
++            tableName: 'inventory',
++            operation: 'deduct',
++            docId: inventoryId,
++            data: {'quantity': supply.quantity},
++          );
+           log(
+diff --git a/lib/core/services/sync/realtime_update_listener.dart b/lib/core/services/sync/realtime_update_listener.dart
+index 33975a9..0ad8c33 100644
+--- a/lib/core/services/sync/realtime_update_listener.dart
++++ b/lib/core/services/sync/realtime_update_listener.dart
+@@ -37,12 +37,14 @@ class RealtimeUpdateListener {
+   // === Callbacks (set by main.dart at startup) ===
+-  void Function(String id)? onCaseAdded;
+-  void Function(String id)? onCaseUpdated;
+-  void Function(String id)? onCaseDeleted;
+-  void Function(String id)? onAttendanceChanged;
+-  void Function(String id)? onInventoryChanged;
+-  void Function(String id)? onPayrollChanged;
+-  void Function(String id)? onShiftsChanged;
+-  void Function(String id)? onUsersChanged;
+-  void Function(String id)? onExpensesChanged;
+-  void Function(String id)? onProceduresChanged;
++  // الإصلاح: النوع Future بدلاً من void — حتى يمكن انتظار اكتمال
++  // المعالجة قبل تقدم علامة الحدود (_lastProcessedAt)
++  Future<void> Function(String id)? onCaseAdded;
++  Future<void> Function(String id)? onCaseUpdated;
++  Future<void> Function(String id)? onCaseDeleted;
++  Future<void> Function(String id)? onAttendanceChanged;
++  Future<void> Function(String id)? onInventoryChanged;
++  Future<void> Function(String id)? onPayrollChanged;
++  Future<void> Function(String id)? onShiftsChanged;
++  Future<void> Function(String id)? onUsersChanged;
++  Future<void> Function(String id)? onExpensesChanged;
++  Future<void> Function(String id)? onProceduresChanged;
+
+@@ -93,3 +95,5 @@ class RealtimeUpdateListener {
+     _subscription = query.snapshots().listen(
+-      (snapshot) => _processSnapshot(snapshot),
++      (snapshot) async {
++        await _processSnapshot(snapshot);
++      },
+       onError: (e) => log('[RealtimeUpdates] Stream error: $e'),
+@@ -99,3 +103,3 @@ class RealtimeUpdateListener {
+   /// معالجة اللقطة - Process incoming snapshot
+-  void _processSnapshot(QuerySnapshot snapshot) {
++  Future<void> _processSnapshot(QuerySnapshot snapshot) async {
+     if (_isProcessing || snapshot.docs.isEmpty) return;
+@@ -104,2 +108,3 @@ class RealtimeUpdateListener {
+     try {
++      // معالجة تسلسلية مع انتظار اكتمال كل حدث
+       for (final doc in snapshot.docs) {
+@@ -128,4 +133,14 @@ class RealtimeUpdateListener {
+
+-        _lastProcessedAt = DateTime.now();
+-        _dispatchSingleEvent(type, targetId);
++        // الإصلاح (خطأان):
++        // 1) كانت العلامة تتقدم إلى DateTime.now() قبل المعالجة — مع عدة
++        //    أحداث في نفس اللقطة كانت الأحداث الأحدث زمنياً من أول حدث
++        //    لكن أقدم من "الآن" تُتخطى ولا تُعالج أبداً.
++        // 2) كانت fire-and-forget بلا انتظار — الآن ننتظر اكتمال المعالجة
++        //    ثم نثبّت الحدود عند زمن الحدث نفسه (وليس زمن "الآن")
++        try {
++          await _dispatchSingleEvent(type, targetId);
++          _lastProcessedAt = eventTime;
++        } catch (e) {
++          log('[RealtimeUpdates] Dispatch error for $type/$targetId: $e');
++        }
+       }
+@@ -139,3 +154,3 @@ class RealtimeUpdateListener {
+   /// معالجة حدث واحد فوراً - Process a single event immediately
+-  void _dispatchSingleEvent(String type, String targetId) {
++  Future<void> _dispatchSingleEvent(String type, String targetId) async {
+     log('[RealtimeUpdates] Dispatching event: $type for ID: $targetId');
+@@ -144,9 +159,9 @@ class RealtimeUpdateListener {
+       case 'case_added':
+-        onCaseAdded?.call(targetId);
++        await onCaseAdded?.call(targetId);
+         break;
+       case 'case_updated':
+-        onCaseUpdated?.call(targetId);
++        await onCaseUpdated?.call(targetId);
+         break;
+       case 'case_deleted':
+-        onCaseDeleted?.call(targetId);
++        await onCaseDeleted?.call(targetId);
+         break;
+@@ -154,21 +169,21 @@ class RealtimeUpdateListener {
+       case 'attendance_checkout':
+-        onAttendanceChanged?.call(targetId);
++        await onAttendanceChanged?.call(targetId);
+         break;
+       case 'inventory_changed':
+-        onInventoryChanged?.call(targetId);
++        await onInventoryChanged?.call(targetId);
+         break;
+       case 'payroll_changed':
+-        onPayrollChanged?.call(targetId);
++        await onPayrollChanged?.call(targetId);
+         break;
+       case 'shift_changed':
+-        onShiftsChanged?.call(targetId);
++        await onShiftsChanged?.call(targetId);
+         break;
+       case 'user_changed':
+-        onUsersChanged?.call(targetId);
++        await onUsersChanged?.call(targetId);
+         break;
+       case 'expense_changed':
+-        onExpensesChanged?.call(targetId);
++        await onExpensesChanged?.call(targetId);
+         break;
+       case 'procedure_changed':
+-        onProceduresChanged?.call(targetId);
++        await onProceduresChanged?.call(targetId);
+         break;
+diff --git a/lib/core/services/sync/sync_manager.dart b/lib/core/services/sync/sync_manager.dart
+index 9b02a99..bedde3c 100644
+--- a/lib/core/services/sync/sync_manager.dart
++++ b/lib/core/services/sync/sync_manager.dart
+@@ -99,4 +99,13 @@ class SyncManager {
+       final db = await _sqliteService.database;
+-      final syncId =
+-          '${tableName}_$docId'; // Use a predictable ID to prevent duplicate pending ops for same record
++
++      // ملاحظة مهمة حول معرّف العملية:
++      // - عمليات create/update/delete تحمل حالة السجل كاملة، لذا استبدال
++      //   العملية السابقة لنفس السجل (last-write-wins) آمن وصحيح.
++      // - عملية deduct جزئية وتراكمية (تُطبَّق محلياً فوراً هنا)، لذا يجب
++      //   أن تحصل على معرّف فريد حتى لا تمحو عمليات خصم سابقة لنفس الصنف
++      //   أو عملية إنشاء/تحديث معلقة له — وإلا يحدث انحراف دائم في الكميات
++      //   بين المحلي وFirestore.
++      final syncId = operation == 'deduct'
++          ? '${tableName}_${operation}_${docId}_${DateTime.now().microsecondsSinceEpoch}'
++          : '${tableName}_$docId';
+
+@@ -324,3 +333,12 @@ class SyncManager {
+   Future<void> processQueue() async {
+-    await _uploadPendingChanges();
++    // حماية من إعادة الدخول: تشغيلان متزامنان يقرآن نفس صفوف pending_sync
++    // ويعالجان نفس العمليات مرتين — عمليات deduct ليست idempotent
++    // فتُخصم الكمية من السحابة مرتين (انحراف دائم في الكميات)
++    if (_isSyncing) return;
++    _isSyncing = true;
++    try {
++      await _uploadPendingChanges();
++    } finally {
++      _isSyncing = false;
++    }
+   }
+@@ -406,3 +424,3 @@ class SyncManager {
+       limit:
+-          50, // Process max 10 operations per cycle to prevent overwhelming the API
++          50, // Process max 50 operations per cycle to prevent overwhelming the API
+     );
+diff --git a/lib/core/widgets/dialogs/custom_date_range_dialog.dart b/lib/core/widgets/dialogs/custom_date_range_dialog.dart
+index ce7212d..911a6a4 100644
+--- a/lib/core/widgets/dialogs/custom_date_range_dialog.dart
++++ b/lib/core/widgets/dialogs/custom_date_range_dialog.dart
+@@ -74,3 +74,4 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
+
+-    if (picked != null) {
++    if (picked != null && mounted) {
++      // فحص mounted: بعد await منتقي التاريخ قد يكون الحوار قد أُغلق
+       setState(() {
+diff --git a/lib/core/widgets/tables/data_table_widget.dart b/lib/core/widgets/tables/data_table_widget.dart
+index de240f4..6570e62 100644
+--- a/lib/core/widgets/tables/data_table_widget.dart
++++ b/lib/core/widgets/tables/data_table_widget.dart
+@@ -97,3 +97,18 @@ class _NewCarePaginatedTableState extends State<NewCarePaginatedTable> {
+   int get _totalPages => (widget.allRows.length / widget.rowsPerPage).ceil();
+-  int get _startIndex => _currentPage * widget.rowsPerPage;
++
++  // الإصلاح: عند تقليص allRows (بحث/فلترة) بينما المستخدم على صفحة متقدمة
++  // كان _startIndex يتجاوز طول القائمة → RangeError وانهيار الشاشة
++  @override
++  void didUpdateWidget(covariant NewCarePaginatedTable oldWidget) {
++    super.didUpdateWidget(oldWidget);
++    if (_startIndex >= widget.allRows.length &&
++        widget.allRows.isNotEmpty) {
++      _currentPage = _totalPages - 1;
++    } else if (widget.allRows.isEmpty) {
++      _currentPage = 0;
++    }
++  }
++
++  int get _startIndex =>
++      (_currentPage * widget.rowsPerPage).clamp(0, widget.allRows.length);
+   int get _endIndex =>
+diff --git a/lib/features/activity_logs/presentation/screens/logs_screen.dart b/lib/features/activity_logs/presentation/screens/logs_screen.dart
+index 890a08c..df1fa34 100644
+--- a/lib/features/activity_logs/presentation/screens/logs_screen.dart
++++ b/lib/features/activity_logs/presentation/screens/logs_screen.dart
+@@ -28,2 +28,9 @@ class _LogsScreenState extends State<LogsScreen> {
+
++  @override
++  void dispose() {
++    // fix: search controller was never disposed (memory leak)
++    _searchController.dispose();
++    super.dispose();
++  }
++
+   Future<void> _loadLogs() async {
+diff --git a/lib/features/attendance/data/repositories/attendance_repository_impl.dart b/lib/features/attendance/data/repositories/attendance_repository_impl.dart
+index ad13592..c85a986 100644
+--- a/lib/features/attendance/data/repositories/attendance_repository_impl.dart
++++ b/lib/features/attendance/data/repositories/attendance_repository_impl.dart
+@@ -3,2 +3,3 @@ import '../../../../core/services/firebase/firebase_service.dart';
+ import '../../../../core/services/local/sqlite_service.dart';
++import '../../../../core/services/sync/sync_manager.dart';
+ import '../../domain/repositories/attendance_repository.dart';
+@@ -23,5 +24,6 @@ class AttendanceRepositoryImpl implements IAttendanceRepository {
+   Future<void> checkIn(AttendanceModel attendance) async {
+-    // 1. Save to Firestore directly
+-    await _remote.checkIn(attendance);
+-    // 2. Also save locally for offline backup
++    // الإصلاح: الكتابة كانت لـ Firestore أولاً بلا معالجة فشل — عند
++    // انقطاع الشبكة يفشل تسجيل الحضور بالكامل ولا يُحفظ محلياً.
++    // الآن: حفظ محلي أولاً (offline-first) ثم رفع للسحابة، وعند الفشل
++    // تُضاف العملية لطابور المزامنة لتنفيذها تلقائياً عند العودة
+     try {
+@@ -29,3 +31,12 @@ class AttendanceRepositoryImpl implements IAttendanceRepository {
+     } catch (e) {
+-      log('[AttendanceRepo] Local backup error: $e');
++      log('[AttendanceRepo] Local checkIn error: $e');
++    }
++    try {
++      await _remote.checkIn(attendance);
++    } catch (e) {
++      log('[AttendanceRepo] Remote checkIn failed, queuing for sync: $e');
++      await _enqueueAttendanceSync(
++        attendanceId: attendance.id,
++        data: attendance.toMap(),
++      );
+     }
+@@ -35,5 +46,4 @@ class AttendanceRepositoryImpl implements IAttendanceRepository {
+   Future<void> checkOut(String attendanceId) async {
+-    // 1. Update on Firestore directly
+-    await _remote.checkOut(attendanceId);
+-    // 2. Also update locally for offline backup
++    // الإصلاح: نفس المشكلة — تحديث Firestore كان يفشل كلياً بدون شبكة
++    // قبل الوصول للتحديث المحلي. الآن: محلي أولاً ثم سحابة مع طابور بديل
+     try {
+@@ -47,3 +57,27 @@ class AttendanceRepositoryImpl implements IAttendanceRepository {
+     } catch (e) {
+-      log('[AttendanceRepo] Local backup error: $e');
++      log('[AttendanceRepo] Local checkout error: $e');
++    }
++    try {
++      await _remote.checkOut(attendanceId);
++    } catch (e) {
++      log('[AttendanceRepo] Remote checkout failed, queuing for sync: $e');
++      // عملية 'update' على attendance يوزعها SyncManager كتسجيل خروج
++      await _enqueueAttendanceSync(attendanceId: attendanceId, data: {});
++    }
++  }
++
++  /// إضافة عملية حضور لطابور المزامنة - Queue attendance op for later sync
++  Future<void> _enqueueAttendanceSync({
++    required String attendanceId,
++    required Map<String, dynamic> data,
++  }) async {
++    try {
++      await SyncManager.instance.enqueue(
++        tableName: 'attendance',
++        operation: data.isEmpty ? 'update' : 'create',
++        docId: attendanceId,
++        data: data,
++      );
++    } catch (e) {
++      log('[AttendanceRepo] Failed to enqueue attendance sync: $e');
+     }
+diff --git a/lib/features/attendance/presentation/cubit/attendance_cubit.dart b/lib/features/attendance/presentation/cubit/attendance_cubit.dart
+index 76e84aa..9f6cb21 100644
+--- a/lib/features/attendance/presentation/cubit/attendance_cubit.dart
++++ b/lib/features/attendance/presentation/cubit/attendance_cubit.dart
+@@ -57,3 +57,6 @@ class AttendanceCubit extends Cubit<AttendanceState> {
+     _autoCheckoutTimer?.cancel();
+-    _autoCheckoutTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
++    // الإصلاح: كان الفحص كل 5 ثوانٍ ينفذ 2-3 استعلامات Firestore لكل مستخدم
++    // (مئات القراءات/ساعة → استنفاد الحصة المجانية). كل 30 ثانية كافية
++    // تماماً لدقة الانصراف التلقائي على مستوى الدقائق
++    _autoCheckoutTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
+       if (state is AttendanceLoaded) {
+@@ -81,3 +84,5 @@ class AttendanceCubit extends Cubit<AttendanceState> {
+     _statusRefreshTimer?.cancel();
+-    _statusRefreshTimer = Timer.periodic(const Duration(seconds: 3), (_) async {
++    // الإصلاح: كان الاستعلام كل 3 ثوانٍ — كل 15 ثانية تكفي لتحديث الحالة
++    // مع خفض استهلاك قراءات Firestore بنسبة 80%
++    _statusRefreshTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
+       if (_currentUserIdForRefresh == userId && state is AttendanceLoaded) {
+@@ -372,7 +377,12 @@ class AttendanceCubit extends Cubit<AttendanceState> {
+
+-      // Calculate lateness (example: if after 9:00 AM)
++      // Calculate lateness
++      // بداية العمل 9:00 صباحاً مع سماحية حتى 9:15
++      // الإصلاح: كان الشرط (hour >= 9 && minute > 15) يجعل أوقاتاً مثل
++      // 10:05 أو 12:00 لا تُحسب متأخرة إطلاقاً (دقيقتها <= 15)
++      final shiftStart = DateTime(now.year, now.month, now.day, 9, 0);
++      final graceEnd = DateTime(now.year, now.month, now.day, 9, 15);
+       int delay = 0;
+       AttendanceStatus status = AttendanceStatus.checkedIn;
+-      if (now.hour >= 9 && now.minute > 15) {
+-        delay = (now.hour - 9) * 60 + now.minute;
++      if (now.isAfter(graceEnd)) {
++        delay = now.difference(shiftStart).inMinutes;
+         status = AttendanceStatus.late;
+diff --git a/lib/features/attendance/presentation/widgets/attendance_scanner_dialog.dart b/lib/features/attendance/presentation/widgets/attendance_scanner_dialog.dart
+index a097cfe..a1ad6cc 100644
+--- a/lib/features/attendance/presentation/widgets/attendance_scanner_dialog.dart
++++ b/lib/features/attendance/presentation/widgets/attendance_scanner_dialog.dart
+@@ -32,2 +32,23 @@ class _AttendanceScannerDialogState extends State<AttendanceScannerDialog> {
+   bool _isProcessing = false;
++  // إنشاء الـ controller مرة واحدة في initState بدلاً من build:
++  // إنشاؤه داخل build كان ينشئ controller جديداً مع كل إعادة بناء
++  // (setState عند المسح) بدون تحرير القديم → استنزاف الكاميرا والذاكرة
++  MobileScannerController? _cameraController;
++
++  @override
++  void initState() {
++    super.initState();
++    if (!Platform.isWindows) {
++      _cameraController = MobileScannerController(
++        facing: CameraFacing.back,
++        torchEnabled: false,
++      );
++    }
++  }
++
++  @override
++  void dispose() {
++    _cameraController?.dispose();
++    super.dispose();
++  }
+
+@@ -70,6 +91,3 @@ class _AttendanceScannerDialogState extends State<AttendanceScannerDialog> {
+               MobileScanner(
+-                controller: MobileScannerController(
+-                  facing: CameraFacing.back,
+-                  torchEnabled: false,
+-                ),
++                controller: _cameraController,
+                 onDetect: (capture) {
+diff --git a/lib/features/auth/data/repositories/auth_repository_impl.dart b/lib/features/auth/data/repositories/auth_repository_impl.dart
+index 0bf32b1..4264720 100644
+--- a/lib/features/auth/data/repositories/auth_repository_impl.dart
++++ b/lib/features/auth/data/repositories/auth_repository_impl.dart
+@@ -1,2 +1,3 @@
+ import 'dart:convert';
++import 'dart:developer';
+ import 'package:cloud_firestore/cloud_firestore.dart';
+@@ -170,3 +171,6 @@ class AuthRepositoryImpl extends FirebaseBase implements IAuthRepository {
+   Stream<UserModel?> watchUserStatus(String uid) {
+-    return _usersRef.doc(uid).snapshots().map((doc) {
++    // الإصلاح: كان حفظ المستخدم محلياً داخل .map() يُنشئ Future مُهملاً —
++    // أي خطأ SQLite يتحول إلى استثناء غير معالج (unhandled exception).
++    // asyncMap ينتظر اكتمال الحفظ قبل إصدار العنصر التالي
++    return _usersRef.doc(uid).snapshots().asyncMap((doc) async {
+       if (doc.exists && doc.data() != null) {
+@@ -174,3 +178,7 @@ class AuthRepositoryImpl extends FirebaseBase implements IAuthRepository {
+         // Also update local storage when status changes
+-        SqliteService.instance.saveUser(user.toSqliteMap());
++        try {
++          await SqliteService.instance.saveUser(user.toSqliteMap());
++        } catch (e) {
++          log('[AuthRepo] Local user cache save error: $e');
++        }
+         return user;
+diff --git a/lib/features/auth/presentation/screens/login_screen.dart b/lib/features/auth/presentation/screens/login_screen.dart
+index eb2b7b8..6609ef4 100644
+--- a/lib/features/auth/presentation/screens/login_screen.dart
++++ b/lib/features/auth/presentation/screens/login_screen.dart
+@@ -12,3 +12,2 @@ import '../cubit/auth_cubit.dart';
+ import '../cubit/auth_state.dart';
+-import '../../../dashboard/presentation/screens/main_layout.dart';
+ import '../widgets/qr_attendance_view.dart';
+@@ -165,5 +164,6 @@ class _LoginScreenState extends State<LoginScreen>
+           UIFeedback.showSuccess(context, 'تم تسجيل الدخول بنجاح. مرحباً بك ${state.user.name}');
+-          Navigator.of(context).pushReplacement(
+-            MaterialPageRoute(builder: (_) => const MainLayout()),
+-          );
++          // الإصلاح: أُزيل Navigator.pushReplacement — جدول app.dart (home:
++          // BlocBuilder) يستبدل الشاشة بـ MainLayout تلقائياً عند
++          // AuthAuthenticated، والتنقل اليدوي كان يُنشئ نسختين من
++          // MainLayout في نفس الـ stack (التراجع يعيد لنفس الشاشة)
+         } else if (state is AuthError) {
+@@ -622,3 +622,3 @@ class _LoginScreenState extends State<LoginScreen>
+
+-  void _showPasswordDialog(UserModel user) {
++  Future<void> _showPasswordDialog(UserModel user) async {
+     final passwordCtrl = TextEditingController();
+@@ -626,3 +626,5 @@ class _LoginScreenState extends State<LoginScreen>
+
+-    showDialog(
++    // الإصلاح: تحرير الـ controller بعد إغلاق الحوار — كان يُنسى بلا dispose
++    try {
++      await showDialog(
+       context: context,
+@@ -842,2 +844,5 @@ class _LoginScreenState extends State<LoginScreen>
+     );
++    } finally {
++      passwordCtrl.dispose();
++    }
+   }
+diff --git a/lib/features/auth/presentation/widgets/qr_attendance_view.dart b/lib/features/auth/presentation/widgets/qr_attendance_view.dart
+index c9e4ebb..8b73599 100644
+--- a/lib/features/auth/presentation/widgets/qr_attendance_view.dart
++++ b/lib/features/auth/presentation/widgets/qr_attendance_view.dart
+@@ -34,2 +34,3 @@ class _QrAttendanceViewState extends State<QrAttendanceView> {
+
++      if (!mounted) return;
+       setState(() {
+@@ -47,4 +48,4 @@ class _QrAttendanceViewState extends State<QrAttendanceView> {
+     } catch (e) {
+-      setState(() => _isLoading = false);
+       if (mounted) {
++        setState(() => _isLoading = false);
+         ScaffoldMessenger.of(context).showSnackBar(
+diff --git a/lib/features/cases/presentation/widgets/case_form_dialog.dart b/lib/features/cases/presentation/widgets/case_form_dialog.dart
+index c185f5e..ed3f711 100644
+--- a/lib/features/cases/presentation/widgets/case_form_dialog.dart
++++ b/lib/features/cases/presentation/widgets/case_form_dialog.dart
+@@ -511,2 +511,5 @@ class _CaseFormDialogState extends State<CaseFormDialog> {
+     return DropdownButtonFormField<String>(
++      // المفتاح يعيد بناء الحقل عند وصول القيمة المحمّلة غير المتزامنة
++      // أو تغييرها — initialValue لا يُعاد قراءته بعد أول بناء
++      key: ValueKey('nurse-$_selNurseId'),
+       initialValue: _selNurseId,
+@@ -566,3 +569,5 @@ class _CaseFormDialogState extends State<CaseFormDialog> {
+                 child: DropdownButtonFormField<String>(
+-                  key: ValueKey('svc_${_selType.name}'),
++                  // تضمين القيمة في المفتاح حتى يعاد بناء الحقل عند التصفير
++                  // بعد الإضافة — وإلا يظل يعرض آخر إجراء مختار
++                  key: ValueKey('svc_${_selType.name}_$_tmpServiceName'),
+                   initialValue: _tmpServiceName,
+@@ -699,2 +704,5 @@ class _CaseFormDialogState extends State<CaseFormDialog> {
+                 child: DropdownButtonFormField<String>(
++                  // تضمين القيمة في المفتاح حتى يعاد بناء الحقل عند التصفير
++                  // بعد الإضافة — وإلا يظل يعرض آخر مستلزم مختار
++                  key: ValueKey('supply-$_tmpSupplyId'),
+                   initialValue: _tmpSupplyId,
+@@ -874,3 +882,12 @@ class _CaseFormDialogState extends State<CaseFormDialog> {
+         if (context.mounted) UIFeedback.showError(context, casesState.message);
+-        casesCubit.loadCases(force: true);
++        // الإصلاح: إعادة التحميل بنفس فلتر الممرض — الاستدعاء بلا nurseId
++        // كان يعيد فلتر _activeNurseId إلى null فيُعرض للممرض كل حالات
++        // المركز (تسريب بيانات مرضى آخرين) بعد أي خطأ في الحفظ
++        final auth = context.read<AuthCubit>();
++        final user = auth.currentUser;
++        final isAuthed = auth.state is AuthAuthenticated;
++        final nurseId = (isAuthed && user != null && !user.role.isAdmin)
++            ? user.id
++            : null;
++        casesCubit.loadCases(force: true, nurseId: nurseId);
+         return;
+diff --git a/lib/features/cases/presentation/widgets/pending_outside_cases_dialog.dart b/lib/features/cases/presentation/widgets/pending_outside_cases_dialog.dart
+index 1c7494e..808020d 100644
+--- a/lib/features/cases/presentation/widgets/pending_outside_cases_dialog.dart
++++ b/lib/features/cases/presentation/widgets/pending_outside_cases_dialog.dart
+@@ -84,3 +84,4 @@ class _PendingOutsideCasesDialogState extends State<PendingOutsideCasesDialog> {
+
+-    if (confirm == true) {
++    if (confirm == true && mounted) {
++      // فحص mounted بعد await showDialog — الحوار قد يكون أُزيل من الشجرة
+       setState(() => _processingCaseId = doc.id);
+diff --git a/lib/features/dashboard/data/repositories/dashboard_repository_impl.dart b/lib/features/dashboard/data/repositories/dashboard_repository_impl.dart
+index cf8b247..0144e13 100644
+--- a/lib/features/dashboard/data/repositories/dashboard_repository_impl.dart
++++ b/lib/features/dashboard/data/repositories/dashboard_repository_impl.dart
+@@ -3,2 +3,3 @@ import '../../../attendance/data/models/attendance_model.dart';
+ import '../../../cases/domain/repositories/cases_repository.dart';
++import '../../../../core/enums/case_status.dart';
+ import '../../domain/repositories/dashboard_repository.dart';
+@@ -75,2 +76,4 @@ class DashboardRepositoryImpl implements IDashboardRepository {
+
++    // الإصلاح: كان الحصر بلا حد أعلى فيشمل حالات أشهر قادمة
++    final endOfMonth = DateTime(targetDate.year, targetDate.month + 1, 1);
+     final monthlyCases = allNurseCases
+@@ -78,4 +81,5 @@ class DashboardRepositoryImpl implements IDashboardRepository {
+           (c) =>
+-              c.caseDate.isAfter(startOfMonth) ||
+-              c.caseDate.isAtSameMomentAs(startOfMonth),
++              (c.caseDate.isAfter(startOfMonth) ||
++                  c.caseDate.isAtSameMomentAs(startOfMonth)) &&
++              c.caseDate.isBefore(endOfMonth),
+         )
+@@ -121,2 +125,13 @@ class DashboardRepositoryImpl implements IDashboardRepository {
+
++    // عدد أيام الحضور الفعلية للممرض خلال الشهر الحالي (تواريخ مميزة)
++    // كان المفتاح غير مُنتَج وتعرض البطاقة 0 دائماً
++    final monthPrefix =
++        '${targetDate.year}-${targetDate.month.toString().padLeft(2, '0')}';
++    final attendanceDaysResult = await db.rawQuery(
++      'SELECT COUNT(DISTINCT date) AS days FROM attendance WHERE userId = ? AND date LIKE ?',
++      [nurseId, '$monthPrefix%'],
++    );
++    final attendanceDays =
++        (attendanceDaysResult.first['days'] as int?) ?? 0;
++
+     return {
+@@ -131,2 +146,7 @@ class DashboardRepositoryImpl implements IDashboardRepository {
+       'attendance': attendance,
++      // حالات المركز (الداخلية) خلال الشهر — كان المفتاح غير مُنتَج
++      'inCenterCases': monthlyCases
++          .where((c) => c.caseType == CaseType.inCenter)
++          .length,
++      'attendanceDays': attendanceDays,
+     };
+diff --git a/lib/features/dashboard/presentation/screens/nurse_dashboard_screen.dart b/lib/features/dashboard/presentation/screens/nurse_dashboard_screen.dart
+index de2a1bc..9c232b9 100644
+--- a/lib/features/dashboard/presentation/screens/nurse_dashboard_screen.dart
++++ b/lib/features/dashboard/presentation/screens/nurse_dashboard_screen.dart
+@@ -68,3 +68,7 @@ class _NurseDashboardScreenState extends State<NurseDashboardScreen> {
+                 if (user != null) {
+-                  await context.read<DashboardCubit>().loadNurseDashboardData(
++                  // التقاط الكيوبيتات قبل الفجوة غير المتزامنة لتجنب
++                  // استخدام context بعد await
++                  final dashboardCubit = context.read<DashboardCubit>();
++                  final attendanceCubit = context.read<AttendanceCubit>();
++                  await dashboardCubit.loadNurseDashboardData(
+                     user.id,
+@@ -73,6 +77,4 @@ class _NurseDashboardScreenState extends State<NurseDashboardScreen> {
+                   // Also refresh attendance data when user pulls to refresh
+-                  context.read<AttendanceCubit>().loadTodayAttendance(
+-                    userId: user.id,
+-                  );
+-                  context.read<AttendanceCubit>().checkTodayStatus(user.id);
++                  attendanceCubit.loadTodayAttendance(userId: user.id);
++                  attendanceCubit.checkTodayStatus(user.id);
+                 }
+diff --git a/lib/features/financials/presentation/widgets/income_summary.dart b/lib/features/financials/presentation/widgets/income_summary.dart
+index 91a671b..e54b756 100644
+--- a/lib/features/financials/presentation/widgets/income_summary.dart
++++ b/lib/features/financials/presentation/widgets/income_summary.dart
+@@ -30,10 +30,20 @@ class IncomeSummary extends StatelessWidget {
+           const SizedBox(height: 20),
+-          _incomeRow(
+-            'حالات اليوم',
+-            state.cases
+-                .where((c) => c.caseDate.day == DateTime.now().day)
+-                .length
+-                .toString(),
+-            AppColors.primary,
+-          ),
++          Builder(builder: (context) {
++            // مقارنة التاريخ الكامل (سنة/شهر/يوم) — المقارنة برقم اليوم فقط
++            // كانت تحتسب حالات أي شهر له نفس رقم اليوم
++            final now = DateTime.now();
++            final todayCasesCount = state.cases
++                .where(
++                  (c) =>
++                      c.caseDate.year == now.year &&
++                      c.caseDate.month == now.month &&
++                      c.caseDate.day == now.day,
++                )
++                .length;
++            return _incomeRow(
++              'حالات اليوم',
++              todayCasesCount.toString(),
++              AppColors.primary,
++            );
++          }),
+           const SizedBox(height: 12),
+diff --git a/lib/features/inventory/presentation/screens/inventory_screen.dart b/lib/features/inventory/presentation/screens/inventory_screen.dart
+index 8760368..d2561bb 100644
+--- a/lib/features/inventory/presentation/screens/inventory_screen.dart
++++ b/lib/features/inventory/presentation/screens/inventory_screen.dart
+@@ -21,3 +21,10 @@ class InventoryScreen extends StatelessWidget {
+         if (state is InventoryInitial) {
+-          context.read<InventoryCubit>().loadInventory();
++          // الإصلاح: استدعاء loadInventory مباشرة أثناء البناء يُصدر حالة
++          // جديدة بشكل متزامن → خطأ "markNeedsBuild called during build".
++          // التأجيل إلى ما بعد إطار البناء الأول
++          WidgetsBinding.instance.addPostFrameCallback((_) {
++            if (context.mounted) {
++              context.read<InventoryCubit>().loadInventory();
++            }
++          });
+         }
+@@ -72,5 +79,7 @@ class InventoryScreen extends StatelessWidget {
+
+-  void _showAddStockDialog(BuildContext context, InventoryModel item) {
++  Future<void> _showAddStockDialog(BuildContext context, InventoryModel item) async {
+     final qtyCtrl = TextEditingController();
+-    showDialog(
++    // الإصلاح: تحرير الـ controller بعد إغلاق الحوار (كان يتسرب بلا dispose)
++    try {
++      await showDialog(
+       context: context,
+@@ -109,2 +118,5 @@ class InventoryScreen extends StatelessWidget {
+     );
++    } finally {
++      qtyCtrl.dispose();
++    }
+   }
+diff --git a/lib/features/payroll/presentation/cubit/payroll_cubit.dart b/lib/features/payroll/presentation/cubit/payroll_cubit.dart
+index 9ea0e9b..ab62bf7 100644
+--- a/lib/features/payroll/presentation/cubit/payroll_cubit.dart
++++ b/lib/features/payroll/presentation/cubit/payroll_cubit.dart
+@@ -93,3 +93,8 @@ class PayrollCubit extends Cubit<PayrollState> {
+     try {
+-      // 1. حذف الرواتب القديمة لهذا الشهر دائماً لتجنب التكرار
++      // 1. جلب الرواتب المحفوظة للشهر
++      // الإصلاح: كان الكود يحذف ALL الرواتب (بما فيها المعتمدة والمدفوعة)
++      // ثم يعيد توليدها كمسودات — فتضيع الاعتمادات والمدفوعات وتُلغى
++      // ميزة "اعتماد الكل" بمجرد أي إعادة تحميل. الآن:
++      //   - الرواتب المعتمدة/المدفوعة تُحفظ كما هي ولا يُعاد توليدها
++      //   - تُحذف المسودات فقط وتُعاد حسابها من البيانات الفعلية
+       final savedPayrolls = await _payrollRepository.getPayrolls(
+@@ -98,8 +103,15 @@ class PayrollCubit extends Cubit<PayrollState> {
+       );
++      final lockedPayrolls = savedPayrolls
++          .where((p) => p.status != 'draft')
++          .toList();
++      final lockedUserIds = lockedPayrolls.map((p) => p.userId).toSet();
++
+       for (final old in savedPayrolls) {
+-        await _payrollRepository.deletePayroll(old.id);
++        if (old.status == 'draft') {
++          await _payrollRepository.deletePayroll(old.id);
++        }
+       }
+
+-      // 2. إعادة الحساب من البيانات الفعلية
+-      final payrolls = await _generateCalculatedPayrolls(
++      // 2. إعادة الحساب من البيانات الفعلية (لغير المعتمد/المدفوع فقط)
++      final generated = await _generateCalculatedPayrolls(
+         targetYear,
+@@ -107,5 +119,10 @@ class PayrollCubit extends Cubit<PayrollState> {
+       );
+-      _currentPayrolls = payrolls;
++      final payrolls = generated
++          .where((p) => !lockedUserIds.contains(p.userId))
++          .toList();
++
++      // 3. دمج المحسوب مع المعتمد/المدفوع المحفوظ
++      _currentPayrolls = [...lockedPayrolls, ...payrolls];
+
+-      // 3. حفظ النتائج محلياً
++      // 4. حفظ النتائج محلياً
+       if (payrolls.isNotEmpty) {
+diff --git a/lib/features/payroll/presentation/screens/payroll_screen.dart b/lib/features/payroll/presentation/screens/payroll_screen.dart
+index 33e8b59..b8bce29 100644
+--- a/lib/features/payroll/presentation/screens/payroll_screen.dart
++++ b/lib/features/payroll/presentation/screens/payroll_screen.dart
+@@ -628,5 +628,7 @@ class _PayrollScreenState extends State<PayrollScreen> {
+
+-  void _showFeeEditDialog(BuildContext context, double currentFee) {
++  Future<void> _showFeeEditDialog(BuildContext context, double currentFee) async {
+     final controller = TextEditingController(text: currentFee.toStringAsFixed(0));
+-    showDialog(
++    // الإصلاح: تحرير الـ controller بعد إغلاق الحوار (كان يتسرب بلا dispose)
++    try {
++      await showDialog(
+       context: context,
+@@ -664,2 +666,5 @@ class _PayrollScreenState extends State<PayrollScreen> {
+     );
++    } finally {
++      controller.dispose();
++    }
+   }
+diff --git a/lib/features/payroll/presentation/widgets/salary_breakdown_card.dart b/lib/features/payroll/presentation/widgets/salary_breakdown_card.dart
+index 73a7abc..4f1bace 100644
+--- a/lib/features/payroll/presentation/widgets/salary_breakdown_card.dart
++++ b/lib/features/payroll/presentation/widgets/salary_breakdown_card.dart
+@@ -408,3 +408,3 @@ class SalaryBreakdownCard extends StatelessWidget {
+   }
+-  void _showEditDialog(BuildContext context, String field) {
++  Future<void> _showEditDialog(BuildContext context, String field) async {
+     final controller = TextEditingController(
+@@ -413,4 +413,6 @@ class SalaryBreakdownCard extends StatelessWidget {
+     final notesController = TextEditingController(text: payroll.notes);
+-    
+-    showDialog(
++
++    // fix: dispose controllers after dialog closes (they were leaking)
++    try {
++      await showDialog(
+       context: context,
+@@ -466,2 +468,6 @@ class SalaryBreakdownCard extends StatelessWidget {
+     );
++    } finally {
++      controller.dispose();
++      notesController.dispose();
++    }
+   }
+diff --git a/lib/features/procedures/data/repositories/procedures_repository_impl.dart b/lib/features/procedures/data/repositories/procedures_repository_impl.dart
+index f4577b1..132ee19 100644
+--- a/lib/features/procedures/data/repositories/procedures_repository_impl.dart
++++ b/lib/features/procedures/data/repositories/procedures_repository_impl.dart
+@@ -53,3 +53,10 @@ class ProceduresRepositoryImpl implements IProceduresRepository {
+     } catch (e) {
+-      // If table is corrupted or schema mismatched, try to recreate it
++      // الإصلاح: كان أي خطأ قراءة (حتى قفل قاعدة البيانات العابر) يؤدي إلى
++      // حذف الجدول كاملاً وخسارة البيانات المحلية. الآن يقتصر إعادة الإنشاء
++      // على خطأ "عدم وجود الجدول" فقط، وباقي الأخطاء تُعاد للمعالج العلوي
++      final message = e.toString().toLowerCase();
++      final isMissingTable =
++          message.contains('no such table') || message.contains('no such: procedures');
++      if (!isMissingTable) rethrow;
++
+       final db = await _local.database;
+diff --git a/lib/features/reports/presentation/screens/reports_screen.dart b/lib/features/reports/presentation/screens/reports_screen.dart
+index d477886..068aaec 100644
+--- a/lib/features/reports/presentation/screens/reports_screen.dart
++++ b/lib/features/reports/presentation/screens/reports_screen.dart
+@@ -85,2 +85,3 @@ class _ReportsScreenState extends State<ReportsScreen>
+     _tabController.dispose();
++    _invoiceScrollController.dispose();
+     super.dispose();
+diff --git a/lib/features/settings/presentation/screens/data_status_screen.dart b/lib/features/settings/presentation/screens/data_status_screen.dart
+index fcf5f2e..8e331ad 100644
+--- a/lib/features/settings/presentation/screens/data_status_screen.dart
++++ b/lib/features/settings/presentation/screens/data_status_screen.dart
+@@ -6,3 +6,2 @@ import '../../../../core/services/local/sqlite_service.dart';
+ import '../../../../core/services/sync/sync_manager.dart';
+-import '../../../../core/services/sync/outside_cases_listener.dart';
+ import '../../../../core/services/notifications/case_change_notifier.dart';
+@@ -103,2 +102,3 @@ class _DataStatusScreenState extends State<DataStatusScreen>
+
++      if (!mounted) return;
+       setState(() {
+@@ -126,2 +126,3 @@ class _DataStatusScreenState extends State<DataStatusScreen>
+       }
++      if (!mounted) return;
+       setState(() => _isLoading = false);
+@@ -665,43 +666,2 @@ class _DataStatusScreenState extends State<DataStatusScreen>
+   }
+-
+-  Widget _buildTestOutsideCaseButton() {
+-    return SizedBox(
+-      width: double.infinity,
+-      child: ElevatedButton.icon(
+-        icon: const Icon(Icons.science_rounded, color: Colors.white),
+-        label: const Text(
+-          'إضافة حالة تجريبية خارجية (outside_cases)',
+-          style: TextStyle(
+-            fontFamily: 'Cairo',
+-            fontWeight: FontWeight.bold,
+-            color: Colors.white,
+-          ),
+-        ),
+-        style: ElevatedButton.styleFrom(
+-          backgroundColor: Colors.deepOrange,
+-          padding: const EdgeInsets.symmetric(vertical: 16),
+-          shape: RoundedRectangleBorder(
+-            borderRadius: BorderRadius.circular(12),
+-          ),
+-        ),
+-        onPressed: _isLoading
+-            ? null
+-            : () async {
+-                try {
+-                  await OutsideCasesListener.instance.addFakeTestCase();
+-                  if (mounted) {
+-                    UIFeedback.showInfo(
+-                      context,
+-                      'تم إضافة حالة تجريبية في outside_cases — سيتم استيرادها تلقائياً',
+-                    );
+-                  }
+-                } catch (e) {
+-                  if (mounted) {
+-                    UIFeedback.showError(context, 'خطأ: $e');
+-                  }
+-                }
+-              },
+-      ),
+-    );
+-  }
+ }
+diff --git a/lib/features/settings/presentation/screens/settings_screen.dart b/lib/features/settings/presentation/screens/settings_screen.dart
+index 0a5c44e..12c7ad2 100644
+--- a/lib/features/settings/presentation/screens/settings_screen.dart
++++ b/lib/features/settings/presentation/screens/settings_screen.dart
+@@ -36,2 +36,3 @@ class _SettingsScreenState extends State<SettingsScreen> {
+     final info = await SqliteService.instance.getClinicInfo();
++    if (!mounted) return;
+     setState(() {
+@@ -462,2 +463,3 @@ class _SettingsScreenState extends State<SettingsScreen> {
+     if (filePath == null) return;
++    if (!mounted) return;
+
+diff --git a/lib/features/shifts/presentation/cubit/shift_cubit.dart b/lib/features/shifts/presentation/cubit/shift_cubit.dart
+index c5d9f90..4456c3f 100644
+--- a/lib/features/shifts/presentation/cubit/shift_cubit.dart
++++ b/lib/features/shifts/presentation/cubit/shift_cubit.dart
+@@ -129,3 +129,5 @@ class ShiftCubit extends Cubit<ShiftState> {
+       await _syncManager.saveShiftWithSync(shift, isNew: false);
+-      await loadTodayShifts();
++      // إعادة تحميل وفق التاريخ المعروض حالياً بدلاً من يوم اليوم فقط،
++      // حتى لا تختفي الورديات المعدلة من الجدول المعروض
++      await _reloadCurrentlyViewedShifts();
+     } catch (e) {
+@@ -149,3 +151,4 @@ class ShiftCubit extends Cubit<ShiftState> {
+       }
+-      await loadTodayShifts();
++      // إعادة تحميل وفق التاريخ المعروض حالياً بدلاً من يوم اليوم فقط
++      await _reloadCurrentlyViewedShifts();
+     } catch (e) {
+@@ -155,2 +158,12 @@ class ShiftCubit extends Cubit<ShiftState> {
+
++  /// إعادة تحميل الورديات حسب التاريخ المعروض حالياً في الواجهة
++  Future<void> _reloadCurrentlyViewedShifts() async {
++    final s = state;
++    if (s is ShiftLoaded && s.selectedDate.isNotEmpty) {
++      await loadShiftsByDate(s.selectedDate);
++    } else {
++      await loadTodayShifts();
++    }
++  }
++
+   /// بحث في الورديات - Search shifts
+diff --git a/lib/features/shifts/presentation/screens/shift_management_screen.dart b/lib/features/shifts/presentation/screens/shift_management_screen.dart
+index 385dac3..91811d0 100644
+--- a/lib/features/shifts/presentation/screens/shift_management_screen.dart
++++ b/lib/features/shifts/presentation/screens/shift_management_screen.dart
+@@ -394,3 +394,5 @@ class _ShiftManagementScreenState extends State<ShiftManagementScreen> {
+
+-    showDialog(
++    // الإصلاح: تحرير الـ controller بعد إغلاق الحوار (كان يتسرب بلا dispose)
++    try {
++      await showDialog(
+       context: context,
+@@ -602,2 +604,5 @@ class _ShiftManagementScreenState extends State<ShiftManagementScreen> {
+     );
++    } finally {
++      notesCtrl.dispose();
++    }
+   }
