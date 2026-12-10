@@ -513,7 +513,8 @@
 +                  selectedIndex: _selectedIndex,
 +                  onItemSelected: (index) {
 +                    setState(() => _selectedIndex = index);
-+                  },
+                   },
+-                ),
 +                  userName: user?.name ?? 'مستخدم',
 +                  userId: user?.id ?? '',
 +                  userRole: user?.role.value ?? 'nurse',
